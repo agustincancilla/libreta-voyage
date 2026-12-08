@@ -270,7 +270,7 @@ a.btn { text-decoration: none; color: var(--ink); display: inline-block; }
   <div class="wrap">
     <section class="panel" id="p-mantenimiento" role="tabpanel">
       <div id="welcome" class="banner info" hidden>
-        <span><b>¡Bienvenido!</b> La libreta está vacía. Para traer tus datos: abrí la libreta de claude.ai, tocá “Pasar a la app sin internet”, copiá y pegalo acá.</span>
+        <span><b>¡Bienvenido!</b> La libreta está vacía. Tocá “Cargar mis datos”: si tenías la copia automática, pegá el link de tu copia de Drive; si no, elegí el archivo de tu copia.</span>
         <button class="btn btn-primary btn-sm" type="button" data-open-data>Cargar mis datos</button>
       </div>
       <div id="backup-reminder" class="banner" hidden>
@@ -374,11 +374,17 @@ a.btn { text-decoration: none; color: var(--ink); display: inline-block; }
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <script>
-const APP_VERSION = "v8"; // igual que VERSION en sw.js: se muestra en "Datos y copias"
+const APP_VERSION = "v9"; // igual que VERSION en sw.js: se muestra en "Datos y copias"
 (() => {
   const STORE_KEY = "libreta-voyage-v1";
   const BACKUP_KEY = "libreta-voyage-ultima-copia";
   const BACKUP_DIAS = 30;
+  // Copia automática en Google Drive (v9): el link del Apps Script de Agus vive solo en este celu, nunca en el repo ni en las copias
+  const NUBE_URL_KEY = "libreta-voyage-nube-url";
+  const NUBE_OK_KEY = "libreta-voyage-nube-ok"; // fecha y hora de la última copia que llegó a Drive
+  const NUBE_PEND_KEY = "libreta-voyage-nube-pendiente"; // hay cambios sin subir
+  const NUBE_APP = "libreta-voyage";
+  let nubeTimer = null, nubeEnviando = false, nubeCambios = 0, nubeError = "";
   const AVISO_DIAS = 30;          // vencimientos (VTV, oblea…): avisa un mes antes
   const AVISOS_CACHE = "libreta-avisos"; // datos para que el service worker avise con la app cerrada
   const COLS = ["vencimientos", "repuestos", "contactos", "marcas", "notas"];
@@ -488,7 +494,7 @@ const APP_VERSION = "v8"; // igual que VERSION en sw.js: se muestra en "Datos y 
     return out;
   }
   let store = loadStore();
-  function persist() { const { arreglado, ...rest } = store; localStorage.setItem(STORE_KEY, JSON.stringify(rest)); }
+  function persist() { const { arreglado, ...rest } = store; localStorage.setItem(STORE_KEY, JSON.stringify(rest)); nubeProgramar(); }
   if (store.arreglado) { delete store.arreglado; try { persist(); } catch (_) {} }
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) {}
 
@@ -883,9 +889,18 @@ const APP_VERSION = "v8"; // igual que VERSION en sw.js: se muestra en "Datos y 
     $("#welcome").hidden = hasData();
     const lb = lastBackup();
     const days = lb ? Math.floor((Date.now() - new Date(lb + "T12:00:00").getTime()) / 86400000) : null;
-    const show = hasData() && (days == null || days >= BACKUP_DIAS);
+    // Copia automática que no sube desde hace 2 días o más (por ejemplo, el link dejó de andar)
+    const okIso = nubeGet(NUBE_OK_KEY);
+    const nubeDias = okIso ? Math.round((parseIso(today()) - parseIso(isoOf(new Date(okIso)))) / 86400000) : null;
+    const nubeMal = !!nubeUrl() && hasData() && !!nubeGet(NUBE_PEND_KEY) && nubeDias != null && nubeDias >= 2;
+    const show = hasData() && (nubeMal || days == null || days >= BACKUP_DIAS);
     $("#backup-reminder").hidden = !show;
-    if (show) $("#backup-reminder-text").textContent = days == null
+    const btn = $("#backup-reminder button");
+    btn.toggleAttribute("data-share-backup", !nubeMal); btn.toggleAttribute("data-open-data", nubeMal);
+    btn.textContent = nubeMal ? "Ver la copia automática" : "Hacer copia";
+    if (show) $("#backup-reminder-text").textContent = nubeMal
+      ? `La copia automática no llega a Drive desde hace ${nubeDias} días. Abrí la app con internet o revisá “Datos y copias”.`
+      : days == null
       ? "Todavía no hiciste ninguna copia de seguridad. Si se borra la app o cambiás de celu, se pierden los datos."
       : `Tu última copia de seguridad es de hace ${days} días.`;
   }
@@ -973,6 +988,256 @@ const APP_VERSION = "v8"; // igual que VERSION en sw.js: se muestra en "Datos y 
   /* ---------- Hoja: datos y copias de seguridad ---------- */
   function exportText() { return JSON.stringify({ app: "libreta-voyage", version: 1, exportado: today(), ...store }, null, 1); }
   function markBackup() { try { localStorage.setItem(BACKUP_KEY, today()); } catch (_) {} renderBanners(); }
+
+  /* ---------- Copia automática en Google Drive (v9, copiado de Mis Finanzas v30) ----------
+     Cada vez que se guarda algo, a los 2 s se manda la copia completa (exportText) al Apps Script que Agus armó en su cuenta
+     (NUBE_SCRIPT). El script la deja en su Drive, en "Copias de mis apps/libreta-voyage": ultima.json (se pisa cada vez) y
+     copia-AAAA-MM-DD.json (una por día, las últimas 30). Sin internet queda pendiente y se manda al volver.
+     Nunca se manda con la app vacía, y al conectar un celu, si Drive ya tiene una copia, pregunta antes de pisarla. Usa el mismo Apps Script que Mis Finanzas (otra carpeta).
+     Todo con function (no const) porque persist() la llama al arrancar, antes de llegar a esta parte del código. */
+  function nubeGet(k) { try { return localStorage.getItem(k); } catch (_) { return null; } }
+  function nubeSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (_) {} }
+  function nubeUrl() { return nubeGet(NUBE_URL_KEY) || ""; }
+  function nubeProgramar() {
+    if (!nubeUrl()) return;
+    nubeCambios++; nubeSet(NUBE_PEND_KEY, "1");
+    clearTimeout(nubeTimer); nubeTimer = setTimeout(nubeEnviar, 2000);
+  }
+  async function nubeEnviar() {
+    clearTimeout(nubeTimer);
+    const url = nubeUrl();
+    if (!url || !nubeGet(NUBE_PEND_KEY) || nubeEnviando || !hasData() || navigator.onLine === false) { nubeRefrescar(); return; }
+    nubeEnviando = true; nubeRefrescar();
+    const cambiosAlEmpezar = nubeCambios;
+    try {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify({ app: NUBE_APP, datos: exportText() }) });
+      let j; try { j = await r.json(); } catch (_) { throw new Error("el link no responde bien"); }
+      if (!j || !j.ok) throw new Error((j && j.error) || "Drive no la guardó");
+      if (nubeCambios === cambiosAlEmpezar) nubeSet(NUBE_PEND_KEY, null);
+      nubeSet(NUBE_OK_KEY, new Date().toISOString()); nubeError = "";
+      markBackup();
+    } catch (e) { nubeError = navigator.onLine === false ? "" : String((e && e.message) || "sin conexión"); }
+    finally { nubeEnviando = false; }
+    nubeRefrescar();
+    if (nubeGet(NUBE_PEND_KEY) && nubeCambios !== cambiosAlEmpezar) nubeTimer = setTimeout(nubeEnviar, 1000);
+  }
+  async function nubeLeer(url, fecha) {
+    let r;
+    try { r = await fetch(`${url}?app=${NUBE_APP}${fecha ? `&fecha=${fecha}` : ""}&t=${Date.now()}`, { cache: "no-store" }); }
+    catch (_) { throw new Error("No hay conexión. Probá de nuevo con internet."); }
+    let j; try { j = await r.json(); } catch (_) { throw new Error("El link no responde bien. Revisá que termine en /exec y que en “Quién tiene acceso” diga “Cualquier persona”."); }
+    if (!j || !j.ok) throw new Error(`Drive respondió con un error: ${(j && j.error) || "desconocido"}`);
+    return j;
+  }
+  // Lee una copia de Drive y la deja lista para cargar: { data, info } o null si Drive no tiene ninguna
+  function nubeCopia(j) {
+    if (!j.datos) return null;
+    const raw = JSON.parse(j.datos);
+    const data = normalize(raw);
+    const cuando = j.actualizado ? nubeCuando(j.actualizado) : raw.exportado ? fmtDate(raw.exportado) : "";
+    return { data, info: `copia${cuando ? (cuando.startsWith("hoy") ? ` de ${cuando}` : ` del ${cuando}`) : ""}, con ${data.repuestos.length} repuestos y ${data.contactos.length} contactos` };
+  }
+  function nubeCuando(iso) {
+    const d = new Date(iso); const dia = isoOf(d); const hora = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    return dia === today() ? `hoy a las ${hora}` : `${fmtDate(dia)} a las ${hora}`;
+  }
+  function nubeEstadoTexto() {
+    const ok = nubeGet(NUBE_OK_KEY), pend = nubeGet(NUBE_PEND_KEY);
+    const ultima = ok ? ` Última copia en Drive: ${nubeCuando(ok)}.` : "";
+    if (nubeEnviando) return "Subiendo la copia a Drive…";
+    if (pend && !hasData()) return "La app está vacía: no se sube nada (así no se pisa tu copia de Drive)." + ultima;
+    if (pend && navigator.onLine === false) return "Sin internet: la copia se sube sola cuando vuelva la señal." + ultima;
+    if (pend && nubeError) return `No se pudo subir (${nubeError}). Se vuelve a intentar sola.` + ultima;
+    if (pend) return "Hay cambios por subir…" + ultima;
+    return "✓ Activa." + ultima;
+  }
+  function nubeRefrescar() { const el = document.getElementById("nube-estado"); if (el) el.textContent = nubeEstadoTexto(); }
+  function nubeActivar(url) {
+    nubeSet(NUBE_URL_KEY, url); nubeSet(NUBE_PEND_KEY, "1"); nubeError = "";
+    nubeEnviar(); openDataSheet(); toast("Copia automática activada");
+  }
+  function nubeSeccionHtml() {
+    if (nubeUrl()) return `
+        <div class="sheet-section">
+          <h3>Copia automática en Google Drive</h3>
+          <p class="small" id="nube-estado" aria-live="polite">${esc(nubeEstadoTexto())}</p>
+          <div class="field"><label for="nube-cual">Qué copia traer</label>
+            <select id="nube-cual"><option value="">La última</option></select></div>
+          <div class="actions">
+            <button class="btn" type="button" id="nube-traer">Traer copia de Drive</button>
+            <button class="btn" type="button" id="nube-subir">Subir ahora</button>
+          </div>
+          <div><button class="linkbtn" type="button" id="nube-desconectar">Desconectar este celu</button></div>
+        </div>`;
+    return `
+        <div class="sheet-section">
+          <h3>Copia automática en Google Drive</h3>
+          <p class="small muted">Cada vez que anotás algo, la app manda una copia a tu Google Drive. Si se borra la app o cambiás de celu, pegás acá el link y vuelve todo.</p>
+          <div class="field"><label for="nube-url">Link de tu copia</label>
+            <input id="nube-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec"></div>
+          <div class="actions">
+            <button class="btn btn-primary" type="button" id="nube-conectar">Conectar</button>
+            <button class="btn" type="button" id="nube-codigo">Copiar el código para Google</button>
+          </div>
+          <div id="nube-eleccion"></div>
+          <details class="small muted">
+            <summary>Cómo armar el link (una sola vez)</summary>
+            <ol>
+              <li><b>Si ya lo armaste para Mis Finanzas, usá el mismo link</b> y salteá estos pasos. Si no: tocá “Copiar el código para Google”.</li>
+              <li>Entrá a <b>script.google.com</b> con tu cuenta (en el celu, con Chrome en “Versión para computadoras”), tocá <b>Nuevo proyecto</b>, borrá lo que hay y pegá el código. Guardá.</li>
+              <li><b>Implementar → Nueva implementación</b> → tipo <b>Aplicación web</b>. “Ejecutar como”: <b>Yo</b>. “Quién tiene acceso”: <b>Cualquier persona</b>. Implementar y dar permiso a tu cuenta.</li>
+              <li>Copiá la <b>URL de la aplicación web</b> (termina en /exec), pegala arriba y tocá Conectar.</li>
+            </ol>
+            <p>Guardá el link en un lugar seguro (por ejemplo, un mail a vos mismo): lo necesitás si cambiás de celu. No se lo pases a nadie: con el link se pueden ver tus datos.</p>
+          </details>
+        </div>`;
+  }
+  function nubeMontar(sheet) {
+    const conectar = sheet.querySelector("#nube-conectar");
+    if (conectar) {
+      sheet.querySelector("#nube-codigo").addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(NUBE_SCRIPT); toast("Código copiado: pegalo en script.google.com"); }
+        catch (_) { const t = sheet.querySelector("#import-text"); t.value = NUBE_SCRIPT; t.select(); toast("El código quedó abajo, en “Texto de la copia”: copialo de ahí"); }
+      });
+      conectar.addEventListener("click", async () => {
+        const url = sheet.querySelector("#nube-url").value.trim();
+        if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { toast("Ese no parece el link: empieza con https://script.google.com/macros/s/ y termina en /exec"); return; }
+        conectar.disabled = true; conectar.textContent = "Conectando…";
+        let copia;
+        try { copia = nubeCopia(await nubeLeer(url)); }
+        catch (e) { toast(e.message || "No se pudo conectar"); conectar.disabled = false; conectar.textContent = "Conectar"; return; }
+        if (!copia) { nubeActivar(url); return; }
+        // Drive ya tiene una copia: no pisarla sin preguntar
+        conectar.textContent = "Conectado";
+        const box = sheet.querySelector("#nube-eleccion");
+        box.innerHTML = `<div class="banner info"><span>En tu Drive ya hay una ${esc(copia.info)}.</span>
+          <div class="actions"><button class="btn btn-primary" type="button" id="nube-usar-drive">Traer la de Drive</button>
+          ${hasData() ? `<button class="btn" type="button" id="nube-usar-celu">Quedarme con lo de este celu</button>` : ""}</div></div>`;
+        box.querySelector("#nube-usar-drive").addEventListener("click", () => {
+          if (hasData() && !box.querySelector("#nube-usar-drive").classList.contains("armed")) {
+            const b = box.querySelector("#nube-usar-drive"); b.classList.add("armed"); b.textContent = "¿Seguro? Se reemplaza lo de este celu"; return;
+          }
+          if (save(() => { store = copia.data; }, "Datos traídos de Drive")) nubeActivar(url);
+        });
+        const celu = box.querySelector("#nube-usar-celu");
+        if (celu) celu.addEventListener("click", () => {
+          if (!celu.classList.contains("armed")) { celu.classList.add("armed"); celu.textContent = "¿Seguro? Se pisa la copia de Drive"; return; }
+          nubeActivar(url);
+        });
+      });
+      return;
+    }
+    const url = nubeUrl(); const cual = sheet.querySelector("#nube-cual");
+    nubeLeer(url).then((j) => {
+      for (const f of j.copias || []) { const o = document.createElement("option"); o.value = f; o.textContent = `La del ${fmtDate(f)}`; cual.appendChild(o); }
+    }).catch(() => {});
+    const traer = sheet.querySelector("#nube-traer");
+    let lista = null;
+    cual.addEventListener("change", () => { lista = null; traer.classList.remove("armed"); traer.textContent = "Traer copia de Drive"; });
+    traer.addEventListener("click", async () => {
+      if (lista) { if (save(() => { store = lista.data; }, "Datos traídos de Drive")) closeSheet(); return; }
+      traer.disabled = true;
+      try { lista = nubeCopia(await nubeLeer(url, cual.value)); }
+      catch (e) { toast(e.message || "No se pudo traer"); }
+      traer.disabled = false;
+      if (!lista) { if (!traer.classList.contains("armed")) traer.textContent = "Traer copia de Drive"; return; }
+      traer.classList.add("armed"); traer.textContent = "Tocá de nuevo para reemplazar lo de este celu";
+      toast(`En Drive: ${lista.info}`);
+    });
+    sheet.querySelector("#nube-subir").addEventListener("click", () => {
+      if (!hasData()) { toast("La app está vacía: no hay nada para subir."); return; }
+      nubeSet(NUBE_PEND_KEY, "1"); nubeError = ""; nubeEnviar();
+    });
+    const desc = sheet.querySelector("#nube-desconectar");
+    desc.addEventListener("click", () => {
+      if (!desc.classList.contains("armed")) { desc.classList.add("armed"); desc.textContent = "¿Seguro? Este celu deja de mandar copias (tocá de nuevo)"; return; }
+      [NUBE_URL_KEY, NUBE_OK_KEY, NUBE_PEND_KEY].forEach((k) => nubeSet(k, null));
+      openDataSheet(); renderBanners(); toast("Copia automática desconectada. Lo que ya está en Drive queda ahí.");
+    });
+  }
+  window.addEventListener("online", nubeEnviar);
+  window.addEventListener("offline", nubeRefrescar);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") nubeEnviar(); });
+  /* Código del Apps Script (el mismo que en Mis Finanzas: sirve para todas las apps, cada una con su carpeta). */
+  const NUBE_SCRIPT = String.raw`// Copia automática de mis apps (Mis Finanzas y las otras) en Google Drive.
+// Guarda en "Copias de mis apps/<app>/": ultima.json (siempre lo último) y una copia por día (las últimas 30).
+const CARPETA = "Copias de mis apps";
+const DIAS = 30;
+const ZONA = "America/Argentina/Buenos_Aires";
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const p = JSON.parse(e.postData.contents);
+    if (!appOk_(p.app) || typeof p.datos !== "string") return responder_({ ok: false, error: "pedido incompleto" });
+    JSON.parse(p.datos); // que sea una copia válida
+    const dir = carpeta_(p.app);
+    const hoy = Utilities.formatDate(new Date(), ZONA, "yyyy-MM-dd");
+    escribir_(dir, "ultima.json", p.datos);
+    escribir_(dir, "copia-" + hoy + ".json", p.datos);
+    const viejas = copias_(dir).slice(DIAS);
+    viejas.forEach(function (c) { c.archivo.setTrashed(true); });
+    return responder_({ ok: true });
+  } catch (err) {
+    return responder_({ ok: false, error: String(err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function doGet(e) {
+  try {
+    const app = e.parameter.app;
+    if (!appOk_(app)) return responder_({ ok: false, error: "falta la app" });
+    const dir = carpeta_(app);
+    const fecha = e.parameter.fecha;
+    const nombre = fecha && /^\d{4}-\d\d-\d\d$/.test(fecha) ? "copia-" + fecha + ".json" : "ultima.json";
+    const it = dir.getFilesByName(nombre);
+    const archivo = it.hasNext() ? it.next() : null;
+    return responder_({
+      ok: true,
+      datos: archivo ? archivo.getBlob().getDataAsString("UTF-8") : null,
+      actualizado: archivo ? archivo.getLastUpdated().toISOString() : null,
+      copias: copias_(dir).map(function (c) { return c.fecha; })
+    });
+  } catch (err) {
+    return responder_({ ok: false, error: String(err) });
+  }
+}
+
+function appOk_(app) { return /^[a-z0-9-]{1,40}$/.test(app || ""); }
+
+function carpeta_(app) { return buscarOCrear_(buscarOCrear_(DriveApp.getRootFolder(), CARPETA), app); }
+
+function buscarOCrear_(padre, nombre) {
+  const it = padre.getFoldersByName(nombre);
+  return it.hasNext() ? it.next() : padre.createFolder(nombre);
+}
+
+function escribir_(dir, nombre, texto) {
+  const it = dir.getFilesByName(nombre);
+  if (it.hasNext()) it.next().setContent(texto);
+  else dir.createFile(nombre, texto, "application/json");
+}
+
+// Copias por día, de la más nueva a la más vieja
+function copias_(dir) {
+  const lista = [];
+  const it = dir.getFiles();
+  while (it.hasNext()) {
+    const f = it.next();
+    const m = f.getName().match(/^copia-(\d{4}-\d\d-\d\d)\.json$/);
+    if (m) lista.push({ fecha: m[1], archivo: f });
+  }
+  lista.sort(function (a, b) { return a.fecha < b.fecha ? 1 : -1; });
+  return lista;
+}
+
+function responder_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+`;
   /* Copia por el menú de compartir del celu (Drive, Gmail, WhatsApp…). Chrome no deja compartir .json, por eso va como .txt. */
   async function shareBackup() {
     let file = null;
@@ -990,9 +1255,10 @@ const APP_VERSION = "v8"; // igual que VERSION en sw.js: se muestra en "Datos y 
       <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="data-title">
         <h2 id="data-title">Datos y copias</h2>
         <p class="small muted">Versión de la app: ${APP_VERSION}</p>
-        <p class="small muted">Tus datos se guardan solo en este celu. Hacé una copia de vez en cuando y guardala en Drive o mandatela por WhatsApp, por si se borra la app o cambiás de teléfono.</p>
+        <p class="small muted">Tus datos se guardan en este celu. Con la copia automática también quedan en tu Google Drive, por si se borra la app o cambiás de teléfono.</p>
+        ${nubeSeccionHtml()}
         <div class="sheet-section">
-          <h3>Hacer copia de seguridad</h3>
+          <h3>Hacer copia a mano</h3>
           <p class="small muted">${lb ? `Última copia: ${fmtDate(lb)}` : "Todavía no hiciste ninguna copia."}</p>
           <div class="actions">
             <button class="btn btn-primary" type="button" id="share-backup">Guardar en Drive o mail</button>
@@ -1015,6 +1281,7 @@ const APP_VERSION = "v8"; // igual que VERSION en sw.js: se muestra en "Datos y 
         </div>
         <div class="sheet-actions"><span></span><div><button class="btn" type="button" data-cancel>Cerrar</button></div></div>
       </div>`);
+    nubeMontar(sheet);
     sheet.querySelector("#share-backup").addEventListener("click", shareBackup);
     sheet.querySelector("#dl-backup").addEventListener("click", () => {
       const blob = new Blob([exportText()], { type: "application/json" });
@@ -1048,6 +1315,7 @@ const APP_VERSION = "v8"; // igual que VERSION en sw.js: se muestra en "Datos y 
   $("#open-data").addEventListener("click", openDataSheet);
 
   renderAll();
+  nubeEnviar(); // si quedó algo sin subir (por ejemplo, se cerró la app sin internet)
   if (notifSoportadas() && Notification.permission === "granted") registrarAvisosDiarios();
 
   if ("serviceWorker" in navigator) {
